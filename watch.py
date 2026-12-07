@@ -192,8 +192,10 @@ def notify(title: str, body: str) -> None:
     url = os.environ.get("WEBHOOK_URL")
     if url:
         try:
-            payload = json.dumps({"text": f"{title}\n{body}", "msgtype": "text",
-                                  "content": f"{title}\n{body}"}).encode()
+            # 钉钉标准格式：text 必须是对象；关键词"小多"置于首行保证安全设置匹配
+            kw = os.environ.get("CW_DING_KEYWORD", "小多")
+            msg = f"{kw}｜{title}\n{body}"
+            payload = json.dumps({"msgtype": "text", "text": {"content": msg}}).encode()
             req = urllib.request.Request(url, data=payload,
                                          headers={"Content-Type": "application/json"})
             urllib.request.urlopen(req, timeout=10).read()
