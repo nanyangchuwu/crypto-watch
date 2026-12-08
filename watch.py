@@ -332,9 +332,11 @@ def notify(title: str, body: str) -> None:
     topic = os.environ.get("NTFY_TOPIC")
     if topic:
         try:
+            # title 走 query 参数（UTF-8 百分号编码）：放 header 会因 latin-1 编码失败，
+            # 中文标题会一直报 "codec can't encode characters"。
+            qs = urllib.parse.urlencode({"title": title, "tags": "chart_with_upwards_trend"})
             req = urllib.request.Request(
-                f"https://ntfy.sh/{urllib.parse.quote(topic)}",
-                data=body.encode(), headers={"Title": title, "Tags": "chart_with_upwards_trend"})
+                f"https://ntfy.sh/{urllib.parse.quote(topic)}?{qs}", data=body.encode())
             urllib.request.urlopen(req, timeout=10).read()
         except Exception as e:
             logline(f"ntfy fail: {e}")
