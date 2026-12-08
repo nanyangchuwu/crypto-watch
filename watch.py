@@ -26,6 +26,11 @@ from pathlib import Path
 
 import pandas as pd
 
+try:
+    import portfolio as PF
+except Exception:
+    PF = None
+
 BASE = Path(os.environ.get("CW_HOME") or (Path(__file__).resolve().parent / "state"))
 DATA = BASE / "data"
 PAPER = BASE / "paper"
@@ -359,13 +364,34 @@ def once(commit: bool, verbose: bool = True) -> list[str]:
         out.append("【美股调仓】移入 " + ",".join(us["moved_in"] or ["无"]) +
                    "　移出 " + ",".join(us["moved_out"] or ["无"]) +
                    f"　下次 {us['next_rebal']}")
+    acct = None
+    if PF is not None and cur_all and os.environ.get("CW_SIM", "1") == "1":
+        try:
+            prices = {p0["pair"]: p0["price"] for p0 in cur_all.values()}
+            longs = [p0["pair"] for p0 in cur_all.values() if p0["long"]]
+            targets = {s0: PF.CRYPTO_CAP / len(longs) for s0 in longs}
+            for s0 in us["hold"]:
+                px = PF.us_price(s0)
+                if px:
+                    prices[s0] = px
+            if us["changed"] or not PF.load()["pos"]:
+                targets.update({s0: PF.US_CAP / len(us["hold"]) for s0 in us["hold"]
+                                if s0 in prices})
+            fills, acct = PF.reconcile(targets, prices)
+            for f0 in fills:
+                out.append("【模拟成交】" + f0)
+        except Exception as e:
+            logline(f"portfolio fail: {e}")
     # 每日 01:00 UTC（北京 09:00）摘要推送一次决策
     digest_file = BASE / "digest_day.txt"
     today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     last_d = digest_file.read_text().strip() if digest_file.exists() else ""
     if os.environ.get("CW_US", "1") == "1" and datetime.now(timezone.utc).hour >= 1 \
             and last_d != today_s and cur_all:
-        out.append("【每日决策摘要】")
+        out.append("【每日决策摘要】" + (
+            "\n" + PF.account_lines(PF.load(),
+                                     {k0: v0["price"] for k0, v0 in cur_all.items()}
+                                     if acct is not None else "") if PF else ""))
         digest_file.write_text(today_s)
     if out:
         for m in out:
@@ -375,6 +401,9 @@ def once(commit: bool, verbose: bool = True) -> list[str]:
                                     "msg": m}, ensure_ascii=False) + "\n")
             print("  >> " + m)
         body = decision_lines(cur_all, us) + "\n\n【变化】\n" + "\n".join(out)
+        if acct is not None and PF is not None:
+            body = PF.account_lines(PF.load(),
+                                    {k0: v0["price"] for k0, v0 in cur_all.items()}) + "\n\n" + body
         notify("加密机会监控", body)
     return out
 
