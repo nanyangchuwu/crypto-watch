@@ -71,11 +71,23 @@ def bn_symbol(pair: str) -> str:
 
 
 def bn(path: str):
-    """币安公共数据镜像（vision 域，无需 key；机房 IP 可通，fapi/api.binance.com 会超时）。"""
-    req = urllib.request.Request(f"{BN_BASE}{path}",
-                                 headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=25) as r:
-        return json.loads(r.read().decode())
+    """币安公共数据镜像（vision 域，无需 key；fapi/api.binance.com 在机房 IP 会超时）。
+
+    vision 域偶发 SSL UNEXPECTED_EOF（连接被提前关掉），带 Connection: close 禁用
+    keep-alive 复用，并对失败做一次重试。
+    """
+    last = None
+    for _ in range(2):
+        try:
+            req = urllib.request.Request(
+                f"{BN_BASE}{path}",
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json",
+                         "Connection": "close"})
+            with urllib.request.urlopen(req, timeout=18) as r:
+                return json.loads(r.read().decode())
+        except Exception as e:      # noqa: BLE001 - 换连接重试一次即可
+            last = e
+    raise last
 
 
 def api(path: str):
@@ -450,7 +462,8 @@ def once(commit: bool, verbose: bool = True) -> list[str]:
                 lev = LEV_MAX if t >= LEV_GATE else 1.0
                 targets[p] = PF.TOTAL_USD * POS_CAP * t * lev
             gross = sum(targets.values())
-            cap_gross = PF.TOTAL_USD * (1 - CASH_MIN) * max(1.0, LEV_MAX)
+            # 上限 = 可用现金（含借款额度）− 现金底仓；借款额度为 0 时就是纯现货口径
+            cap_gross = PF.TOTAL_USD * (1 - CASH_MIN) + PF.DEBT_MAX
             if gross > cap_gross > 0:
                 k = cap_gross / gross
                 targets = {s0: v * k for s0, v in targets.items()}
