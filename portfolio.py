@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -20,8 +21,9 @@ TOTAL_USD = 1000.0
 CRYPTO_CAP = TOTAL_USD * 0.5
 US_CAP = TOTAL_USD * 0.5
 COST = 10e-4                     # 单边综合成本（手续费+滑点）
-BOOK = Path(__file__).resolve().parent / "state" / "portfolio.json"
-LEDGER = Path(__file__).resolve().parent / "state" / "ledger.jsonl"
+_SD = Path(os.environ.get("CW_HOME") or (Path(__file__).resolve().parent / "state")) / "paper"
+BOOK = _SD / "portfolio.json"
+LEDGER = _SD / "ledger.jsonl"
 
 UA = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
 
