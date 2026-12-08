@@ -18,9 +18,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 TOTAL_USD = 1000.0
-CRYPTO_CAP = TOTAL_USD * 0.5
-US_CAP = TOTAL_USD * 0.5
-COST = 10e-4                     # 单边综合成本（手续费+滑点）
+CRYPTO_CAP = TOTAL_USD * 0.5      # 旧均分口径，已由 watch.py 的 POS_CAP×target_pos 取代
+US_CAP = TOTAL_USD * 0.5          # 美股腿额度（CW_US=0 时不参与）
+COST = 10e-4                      # 单边综合成本（手续费+滑点）
+DEBT_MAX = float(os.environ.get("CW_DEBT_MAX", "0") or 0)   # 允许的负现金上限（杠杆借款额度）
 _SD = Path(os.environ.get("CW_HOME") or (Path(__file__).resolve().parent / "state")) / "paper"
 BOOK = _SD / "portfolio.json"
 LEDGER = _SD / "ledger.jsonl"
@@ -115,7 +116,8 @@ def reconcile(targets: dict[str, float], prices: dict[str, float]) -> tuple[list
         if gap > 1 and sym in prices and prices[sym] > 0 and drift_ok(sym, cur_usd, tgt):
             buys.append((sym, gap))
     need = sum(g for _, g in buys)
-    k = min(1.0, b["cash"] / need) if need > 0 else 0.0
+    # 现金约束：允许透支到 -DEBT_MAX（杠杆借款额度），DEBT_MAX=0 即纯现货不透支
+    k = min(1.0, max(0.0, (b["cash"] + DEBT_MAX)) / need) if need > 0 else 0.0
     for sym, gap in buys:
         spend = gap * k
         qty = spend / (prices[sym] * (1 + COST))

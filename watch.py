@@ -39,7 +39,10 @@ ALERTS = PAPER / "alerts.jsonl"
 LOG = PAPER / "watch.log"
 PAPER.mkdir(parents=True, exist_ok=True)
 
-PAIRS = tuple(x.strip().upper() for x in os.environ.get("CW_PAIRS", "BTC_USDT,ETH_USDT").split(",") if x.strip())
+PAIRS = tuple(x.strip().upper() for x in os.environ.get(
+    "CW_PAIRS",
+    "BTC_USDT,ETH_USDT,SOL_USDT,BNB_USDT,XRP_USDT,DOGE_USDT,ADA_USDT,AVAX_USDT,LINK_USDT"
+).split(",") if x.strip())
 CARRY_MIN_ANN = float(os.environ.get("CW_CARRY_MIN", "5.0") or 5.0)  # 资金费率年化低于这个数，carry 不值得上
 DEEP_PANIC = -0.30       # 距 MA200 低于此值视为深度超跌（提示别抄底）
 
@@ -53,6 +56,26 @@ MOM_MODE = os.environ.get("CW_MOM_MODE", "ensemble").strip().lower()
 MOM_SINGLE = int(os.environ.get("CW_MOM_WIN", "20"))   # 单窗模式默认 20：BTC 1.395 vs 30日 1.230
 CONFIRM = int(os.environ.get("CW_CONFIRM", "0") or 0)
 VOL_TARGET = float(os.environ.get("CW_VOL_TARGET", "0") or 0)
+POS_CAP = float(os.environ.get("CW_POS_CAP", "0.35") or 0.35)     # 单腿名义上限（占总资金）
+LEV_MAX = float(os.environ.get("CW_LEV", "1") or 1)               # 最大杠杆，只在强信号启用
+CASH_MIN = float(os.environ.get("CW_CASH_MIN", "0.15") or 0.15)   # 现金底仓，永不满仓
+LEV_GATE = float(os.environ.get("CW_LEV_GATE", "0.75") or 0.75)   # 仓位建议≥此值才上杠杆
+
+
+BN_BASE = os.environ.get("CW_BN_BASE", "https://data-api.binance.vision")
+
+
+def bn_symbol(pair: str) -> str:
+    """BTC_USDT -> BTCUSDT（币安现货/合约的统一符号）。"""
+    return pair.replace("_", "").upper()
+
+
+def bn(path: str):
+    """币安公共数据镜像（vision 域，无需 key；机房 IP 可通，fapi/api.binance.com 会超时）。"""
+    req = urllib.request.Request(f"{BN_BASE}{path}",
+                                 headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return json.loads(r.read().decode())
 
 
 def api(path: str):
@@ -64,18 +87,26 @@ def api(path: str):
 
 
 def history(pair: str, limit: int = 300) -> pd.Series:
-    """直接从 gate 拉日线收盘（含当日未收盘那根），永远新鲜，不依赖本地 csv。"""
-    d = api(f"/spot/candlesticks?currency_pair={pair}&interval=1d&limit={limit}")
-    idx = [pd.Timestamp(int(x[0]), unit="s", tz="UTC").tz_localize(None) for x in d]
-    return pd.Series([float(x[2]) for x in d], index=idx)
+    """日线收盘（含当日未收盘那根）。币安现货优先，gate 回退。"""
+    try:
+        d = bn(f"/api/v3/klines?symbol={bn_symbol(pair)}&interval=1d&limit={limit}")
+        idx = [pd.Timestamp(int(x[0]), unit="ms", tz="UTC").tz_localize(None) for x in d]
+        return pd.Series([float(x[4]) for x in d], index=idx)
+    except Exception:
+        d = api(f"/spot/candlesticks?currency_pair={pair}&interval=1d&limit={limit}")
+        idx = [pd.Timestamp(int(x[0]), unit="s", tz="UTC").tz_localize(None) for x in d]
+        return pd.Series([float(x[2]) for x in d], index=idx)
 
 
 def snap(pair: str) -> dict:
     s = history(pair, 300)
     try:
-        last = float(api(f"/spot/tickers?currency_pair={pair}")[0]["last"])
+        last = float(bn(f"/api/v3/ticker/price?symbol={bn_symbol(pair)}")["price"])
     except Exception:
-        last = float(s.iloc[-1])
+        try:
+            last = float(api(f"/spot/tickers?currency_pair={pair}")[0]["last"])
+        except Exception:
+            last = float(s.iloc[-1])
 
     arr = s.to_numpy(dtype=float).copy()
     arr[-1] = last                      # 当日用实时价替代未收盘的收盘价
@@ -108,10 +139,13 @@ def snap(pair: str) -> dict:
     if long:
         tpos = round(min(1.0, VOL_TARGET / rv), 2) if (VOL_TARGET > 0 and rv > 0) else 1.0
 
-    fr = sorted(api(f"/futures/usdt/funding_rate?contract={pair}&limit=60"),
-                key=lambda x: int(x["t"]))
-    cum20 = sum(float(x["r"]) for x in fr[-20:])
-    ann20 = cum20 * (365 / 20) * 100
+    try:
+        fr = sorted(api(f"/futures/usdt/funding_rate?contract={pair}&limit=60"),
+                    key=lambda x: int(x["t"]))
+        cum20 = sum(float(x["r"]) for x in fr[-20:])
+        ann20 = cum20 * (365 / 20) * 100
+    except Exception:
+        cum20, ann20 = 0.0, 0.0
 
     return dict(
         pair=pair, ts=datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -405,8 +439,21 @@ def once(commit: bool, verbose: bool = True) -> list[str]:
                     cc = us_close(s0, US_POOL[s0])
                     if cc:
                         prices[s0] = cc[-1]
-            longs = [p0["pair"] for p0 in cur_all.values() if p0["long"]]
-            targets = {s0: PF.CRYPTO_CAP / len(longs) for s0 in longs}
+            # 币安腿：按每 pair 的波动率定档仓位（target_pos）× 单腿上限，强信号才上杠杆；
+            # 永不满仓——总名义夹在 净值×(1-现金底仓)×杠杆 以内，超出按比例缩。
+            targets = {}
+            for p0 in cur_all.values():
+                p = p0["pair"]
+                t = float(p0.get("target_pos") or 0.0)
+                if not p0.get("long") or t <= 0 or p not in prices:
+                    continue
+                lev = LEV_MAX if t >= LEV_GATE else 1.0
+                targets[p] = PF.TOTAL_USD * POS_CAP * t * lev
+            gross = sum(targets.values())
+            cap_gross = PF.TOTAL_USD * (1 - CASH_MIN) * max(1.0, LEV_MAX)
+            if gross > cap_gross > 0:
+                k = cap_gross / gross
+                targets = {s0: v * k for s0, v in targets.items()}
             for s0 in us["hold"]:
                 cc = us_close(s0, US_POOL.get(s0, "stocks"))
                 if cc:
