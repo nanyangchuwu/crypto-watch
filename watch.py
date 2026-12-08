@@ -211,7 +211,7 @@ def us_close(sym: str, ac: str = "stocks") -> list[float]:
 
 
 def us_decision() -> dict:
-    """返回 {hold, next_rebal, changed, moved_in, moved_out, note}。"""
+    """返回 {hold, next_rebal, changed, moved_in, moved_out, note}。hold=实际持仓目标：调仓日=新 top，其余=冻结存档（42 交易日轮动，不追每日 live 榜）。"""
     scores = {}
     for sym, ac in US_POOL.items():
         c = us_close(sym, ac)
@@ -248,7 +248,7 @@ def us_decision() -> dict:
         if not US_STATE.exists():
             US_STATE.parent.mkdir(parents=True, exist_ok=True)
             US_STATE.write_text(json.dumps(st))
-    return dict(hold=top, next_rebal=next_rebal, changed=changed,
+    return dict(hold=st["hold"], next_rebal=next_rebal, changed=changed,
                 moved_in=moved_in, moved_out=moved_out,
                 note=f"{'调仓日到了' if changed else '未到调仓日，继续持有'}")
 
@@ -396,6 +396,13 @@ def once(commit: bool, verbose: bool = True) -> list[str]:
     acct = None
     if PF is not None and cur_all and os.environ.get("CW_SIM", "1") == "1":
         try:
+            # 账本现有持仓也要按市价定价：调仓日被移出的旧持仓不在 us["hold"] 里，
+            # 否则 reconcile 卖出时 prices[sym] 缺价直接抛异常、整块静默跳过。
+            for s0 in PF.load()["pos"]:
+                if s0 not in prices and s0 in US_POOL:
+                    cc = us_close(s0, US_POOL[s0])
+                    if cc:
+                        prices[s0] = cc[-1]
             longs = [p0["pair"] for p0 in cur_all.values() if p0["long"]]
             targets = {s0: PF.CRYPTO_CAP / len(longs) for s0 in longs}
             for s0 in us["hold"]:

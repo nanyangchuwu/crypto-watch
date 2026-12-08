@@ -91,21 +91,22 @@ def reconcile(targets: dict[str, float], prices: dict[str, float]) -> tuple[list
 
     # 先卖（减仓/清仓）
     for sym in list(b["pos"].keys()):
-        cur_usd = b["pos"][sym]["qty"] * prices.get(sym, b["pos"][sym]["cost"])
+        px0 = prices.get(sym, b["pos"][sym]["cost"])   # 缺价时按成本价兜底，避免整块抛异常
+        cur_usd = b["pos"][sym]["qty"] * px0
         tgt = targets.get(sym, 0.0)
         if tgt < cur_usd and drift_ok(sym, cur_usd, tgt):
             sell_usd = cur_usd - tgt
-            qty = min(b["pos"][sym]["qty"], sell_usd / max(prices.get(sym, 1e-9), 1e-9))
-            proceeds = qty * prices[sym] * (1 - COST)
+            qty = min(b["pos"][sym]["qty"], sell_usd / max(px0, 1e-9))
+            proceeds = qty * px0 * (1 - COST)
             b["cash"] += proceeds
             avg = b["pos"][sym]["cost"]
-            pnl = qty * (prices[sym] - avg)
+            pnl = qty * (px0 - avg)
             b["pos"][sym]["qty"] -= qty
-            if b["pos"][sym]["qty"] * prices[sym] < 0.5:
+            if b["pos"][sym]["qty"] * px0 < 0.5:
                 del b["pos"][sym]
-            fills.append(f"卖 {sym} {qty:.6g} @ {prices[sym]:,.4f}（费用 {qty*prices[sym]*COST:.2f}$，"
+            fills.append(f"卖 {sym} {qty:.6g} @ {px0:,.4f}（费用 {qty*px0*COST:.2f}$，"
                          f"已实现 {pnl:+.2f}$）")
-            record(dict(ts=now(), side="sell", sym=sym, qty=qty, px=prices[sym], pnl=round(pnl, 2)))
+            record(dict(ts=now(), side="sell", sym=sym, qty=qty, px=px0, pnl=round(pnl, 2)))
     # 再买（按目标缺口，现金约束下按比例）
     buys = []
     for sym, tgt in targets.items():
