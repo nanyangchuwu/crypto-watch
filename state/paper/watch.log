@@ -1,3 +1,0 @@
-2026-12-07T20:34:17 loop err: [Errno 2] No such file or directory: '/Users/dayou/Documents/deepseek-harness/default-workspace/crypto-re/altare/state/paper/state.json'
-2026-12-07T20:35:04 ALERT [首次] BTC_USDT 状态 空，价 47,091
-2026-12-07T21:25:28 snap BTC_USDT fail: <urlopen error [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1010)>

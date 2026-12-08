@@ -32,6 +32,7 @@ PAPER = BASE / "paper"
 STATE = PAPER / "state.json"
 ALERTS = PAPER / "alerts.jsonl"
 LOG = PAPER / "watch.log"
+PAPER.mkdir(parents=True, exist_ok=True)
 
 PAIRS = tuple(x.strip().upper() for x in os.environ.get("CW_PAIRS", "BTC_USDT,ETH_USDT").split(",") if x.strip())
 CARRY_MIN_ANN = float(os.environ.get("CW_CARRY_MIN", "5.0") or 5.0)  # 资金费率年化低于这个数，carry 不值得上
@@ -120,6 +121,122 @@ def snap(pair: str) -> dict:
         trigger_ens=float(trig_ens), rv20=round(rv, 4), target_pos=tpos,
         cum20=cum20, ann20=ann20, carry=bool(cum20 > 0),
     )
+
+
+
+# ==================== 美股轮动腿（L189 动量 / 前5 / 42交易日调仓）====================
+US_POOL = {
+    "XLK": "etf", "XLE": "etf", "XLF": "etf", "XLV": "etf", "XLI": "etf",
+    "XLY": "etf", "XLP": "etf", "SMH": "etf", "IWM": "etf", "GLD": "etf",
+    "AAPL": "stocks", "MSFT": "stocks", "GOOGL": "stocks", "AMZN": "stocks",
+    "NVDA": "stocks", "META": "stocks", "TSLA": "stocks", "AMD": "stocks",
+    "AVGO": "stocks", "NFLX": "stocks", "JPM": "stocks",
+    "SPY": "etf", "QQQ": "etf",
+}
+US_LOOKBACK, US_TOPK, US_REBAL = 189, 5, 42
+US_ANCHOR_DEFAULT = "2026-11-09"          # 回测最后一次调仓日，作为实盘锚点
+US_CACHE = BASE / "us_cache.json"
+US_STATE = BASE / "us_state.json"
+
+
+def us_http(url: str) -> dict | list:
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/122.0",
+        "Accept": "application/json", "Origin": "https://www.nasdaq.com",
+        "Referer": "https://www.nasdaq.com/"})
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return json.loads(r.read())
+
+
+def us_close(sym: str, ac: str) -> list[float]:
+    """日线收盘序列，全池按天缓存（每天只拉一次 23 个请求）。"""
+    cache = {}
+    if US_CACHE.exists():
+        try:
+            cache = json.loads(US_CACHE.read_text())
+        except Exception:
+            cache = {}
+    key = f"{sym}|{ac}"
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if cache.get(key, {}).get("day") == today:
+        return cache[key]["closes"]
+    for i in range(3):
+        try:
+            j = us_http(f"https://api.nasdaq.com/api/quote/{sym}/chart?"
+                        f"assetclass={ac}&fromdate=2021-06-01&todate={today}")
+            closes = [float(x["z"]["close"]) for x in j["data"]["chart"]]
+            cache[key] = {"day": today, "closes": closes}
+            US_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            US_CACHE.write_text(json.dumps(cache))
+            return closes
+        except Exception as e:
+            logline(f"us {sym} retry{i}: {e}")
+            time.sleep(2 * (i + 1))
+    if cache.get(key):
+        return cache[key]["closes"]          # 拉不动就用今天的旧缓存
+    return []
+
+
+def us_decision() -> dict:
+    """返回 {hold, next_rebal, changed, moved_in, moved_out, note}。"""
+    scores = {}
+    for sym, ac in US_POOL.items():
+        c = us_close(sym, ac)
+        if len(c) > US_LOOKBACK + 5:
+            scores[sym] = c[-1] / c[-1 - US_LOOKBACK] - 1
+        time.sleep(0.15)
+    if len(scores) < 15:
+        return dict(hold=[], next_rebal="?", changed=False, moved_in=[], moved_out=[],
+                    note="美股数据不足，跳过")
+    top = sorted(scores, key=scores.get, reverse=True)[:US_TOPK]
+    st = {}
+    if US_STATE.exists():
+        try:
+            st = json.loads(US_STATE.read_text())
+        except Exception:
+            st = {}
+    anchor = pd.Timestamp(st.get("anchor", US_ANCHOR_DEFAULT))
+    old = st.get("hold") or top
+    bd = pd.bdate_range(anchor, periods=US_REBAL + 1)
+    next_rebal = bd[-1].strftime("%Y-%m-%d")
+    changed, moved_in, moved_out = False, [], []
+    today = pd.Timestamp(datetime.now(timezone.utc).date())
+    if today >= bd[-1]:                        # 到调仓日：换仓并前移锚点
+        moved_in = [x for x in top if x not in old]
+        moved_out = [x for x in old if x not in top]
+        changed = bool(moved_in or moved_out) or not st.get("hold")
+        st = dict(anchor=today.strftime("%Y-%m-%d"), hold=top)
+        US_STATE.parent.mkdir(parents=True, exist_ok=True)
+        US_STATE.write_text(json.dumps(st))
+        nd = pd.bdate_range(today, periods=US_REBAL + 1)
+        next_rebal = nd[-1].strftime("%Y-%m-%d")
+    else:
+        st.setdefault("hold", top)
+        if not US_STATE.exists():
+            US_STATE.parent.mkdir(parents=True, exist_ok=True)
+            US_STATE.write_text(json.dumps(st))
+    return dict(hold=top, next_rebal=next_rebal, changed=changed,
+                moved_in=moved_in, moved_out=moved_out,
+                note=f"{'调仓日到了' if changed else '未到调仓日，继续持有'}")
+
+
+def decision_lines(cur_all: dict, us: dict) -> str:
+    """每次推送都带的『当下决策』块。"""
+    L = ["【当下决策】"]
+    for pair, c in cur_all.items():
+        if c["long"]:
+            pos = f"仓位{c['target_pos']*100:.0f}%" if c["target_pos"] else "满仓"
+            L.append(f"· {pair} 持有({pos})，跌破 {c['trigger_ens']:,.0f} 离场")
+        else:
+            L.append(f"· {pair} 空仓，翻多需收盘> {c['trigger_ens']:,.0f}"
+                     f"（现 {c['price']:,.0f}，差 {(c['trigger_ens']/c['price']-1)*100:+.0f}%）")
+        if c["ann20"] >= CARRY_MIN_ANN:
+            L.append(f"· {pair} carry 可上（费率年化 {c['ann20']:.1f}%≥{CARRY_MIN_ANN:.0f}%）")
+    if us["hold"]:
+        L.append(f"· 美股持有：{','.join(us['hold'])}（下次调仓 {us['next_rebal']}，{us['note']}）")
+    else:
+        L.append(f"· 美股：{us['note']}")
+    return "\n".join(L)
 
 
 def label(st: dict) -> str:
@@ -236,13 +353,29 @@ def once(commit: bool, verbose: bool = True) -> list[str]:
     if commit and cur_all:
         merged = {**prev_all, **cur_all}
         STATE.write_text(json.dumps(merged, ensure_ascii=False, indent=1))
-    for m in out:
-        logline("ALERT " + m)
-        with ALERTS.open("a") as f:
-            f.write(json.dumps({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                                "msg": m}, ensure_ascii=False) + "\n")
-        print("  >> " + m)
-        notify("加密机会监控", m)
+    us = us_decision() if os.environ.get("CW_US", "1") == "1" else dict(
+        hold=[], next_rebal="?", changed=False, moved_in=[], moved_out=[], note="已关闭")
+    if us["changed"] and us["hold"]:
+        out.append("【美股调仓】移入 " + ",".join(us["moved_in"] or ["无"]) +
+                   "　移出 " + ",".join(us["moved_out"] or ["无"]) +
+                   f"　下次 {us['next_rebal']}")
+    # 每日 01:00 UTC（北京 09:00）摘要推送一次决策
+    digest_file = BASE / "digest_day.txt"
+    today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    last_d = digest_file.read_text().strip() if digest_file.exists() else ""
+    if os.environ.get("CW_US", "1") == "1" and datetime.now(timezone.utc).hour >= 1 \
+            and last_d != today_s and cur_all:
+        out.append("【每日决策摘要】")
+        digest_file.write_text(today_s)
+    if out:
+        for m in out:
+            logline("ALERT " + m)
+            with ALERTS.open("a") as f:
+                f.write(json.dumps({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                    "msg": m}, ensure_ascii=False) + "\n")
+            print("  >> " + m)
+        body = decision_lines(cur_all, us) + "\n\n【变化】\n" + "\n".join(out)
+        notify("加密机会监控", body)
     return out
 
 
