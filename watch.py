@@ -144,42 +144,70 @@ US_CACHE = BASE / "us_cache.json"
 US_STATE = BASE / "us_state.json"
 
 
-def us_http(url: str) -> dict | list:
-    req = urllib.request.Request(url, headers={
+def _get(url: str, hdr: dict) -> bytes:
+    req = urllib.request.Request(url, headers=hdr)
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return r.read()
+
+
+def _via_nasdaq(sym: str, ac: str, today: str) -> list[float]:
+    j = json.loads(_get(f"https://api.nasdaq.com/api/quote/{sym}/chart?"
+                        f"assetclass={ac}&fromdate=2021-06-01&todate={today}", {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/122.0",
         "Accept": "application/json", "Origin": "https://www.nasdaq.com",
-        "Referer": "https://www.nasdaq.com/"})
-    with urllib.request.urlopen(req, timeout=25) as r:
-        return json.loads(r.read())
+        "Referer": "https://www.nasdaq.com/"}))
+    return [float(x["z"]["close"]) for x in j["data"]["chart"]]
 
 
-def us_close(sym: str, ac: str) -> list[float]:
-    """日线收盘序列，全池按天缓存（每天只拉一次 23 个请求）。"""
+def _via_yahoo(sym: str) -> list[float]:
+    j = json.loads(_get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?"
+                        f"range=5y&interval=1d", {"User-Agent": "Mozilla/5.0"}))
+    res = j["chart"]["result"][0]
+    closes = res["indicators"]["quote"][0]["close"]
+    return [float(x) for x in closes if x is not None]
+
+
+def _via_stooq(sym: str) -> list[float]:
+    txt = _get(f"https://stooq.com/q/d/l/?s={sym.lower()}.us&i=d",
+               {"User-Agent": "Mozilla/5.0"}).decode("utf-8", "ignore")
+    out = []
+    for line in txt.splitlines()[1:]:
+        parts = line.split(",")
+        if len(parts) >= 5:
+            try:
+                out.append(float(parts[4]))
+            except ValueError:
+                pass
+    return out
+
+
+def us_close(sym: str, ac: str = "stocks") -> list[float]:
+    """多源回退：nasdaq（机房 IP 可能被 Akamai 拦）→ yahoo → stooq。按天缓存。"""
     cache = {}
     if US_CACHE.exists():
         try:
             cache = json.loads(US_CACHE.read_text())
         except Exception:
             cache = {}
-    key = f"{sym}|{ac}"
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    if cache.get(key, {}).get("day") == today:
-        return cache[key]["closes"]
-    for i in range(3):
+    hit = cache.get(sym)
+    if hit and hit.get("day") == today and hit.get("closes"):
+        return hit["closes"]
+    tries = (("nasdaq", lambda: _via_nasdaq(sym, ac, today)),
+             ("yahoo", lambda: _via_yahoo(sym)),
+             ("stooq", lambda: _via_stooq(sym)))
+    for name, fn in tries:
         try:
-            j = us_http(f"https://api.nasdaq.com/api/quote/{sym}/chart?"
-                        f"assetclass={ac}&fromdate=2021-06-01&todate={today}")
-            closes = [float(x["z"]["close"]) for x in j["data"]["chart"]]
-            cache[key] = {"day": today, "closes": closes}
-            US_CACHE.parent.mkdir(parents=True, exist_ok=True)
-            US_CACHE.write_text(json.dumps(cache))
-            return closes
+            closes = fn()
+            if len(closes) > US_LOOKBACK + 5:
+                cache[sym] = {"day": today, "closes": closes, "src": name}
+                US_CACHE.parent.mkdir(parents=True, exist_ok=True)
+                US_CACHE.write_text(json.dumps(cache))
+                return closes
         except Exception as e:
-            logline(f"us {sym} retry{i}: {e}")
-            time.sleep(2 * (i + 1))
-    if cache.get(key):
-        return cache[key]["closes"]          # 拉不动就用今天的旧缓存
-    return []
+            logline(f"us {sym} {name} fail: {str(e)[:60]}")
+        time.sleep(0.5)
+    return hit["closes"] if hit else []          # 全挂就用旧缓存
 
 
 def us_decision() -> dict:
@@ -192,7 +220,7 @@ def us_decision() -> dict:
         time.sleep(0.15)
     if len(scores) < 15:
         return dict(hold=[], next_rebal="?", changed=False, moved_in=[], moved_out=[],
-                    note="美股数据不足，跳过")
+                    note=f"美股数据不足({len(scores)}/23)，跳过")
     top = sorted(scores, key=scores.get, reverse=True)[:US_TOPK]
     st = {}
     if US_STATE.exists():
@@ -371,9 +399,9 @@ def once(commit: bool, verbose: bool = True) -> list[str]:
             longs = [p0["pair"] for p0 in cur_all.values() if p0["long"]]
             targets = {s0: PF.CRYPTO_CAP / len(longs) for s0 in longs}
             for s0 in us["hold"]:
-                px = PF.us_price(s0)
-                if px:
-                    prices[s0] = px
+                cc = us_close(s0, US_POOL.get(s0, "stocks"))
+                if cc:
+                    prices[s0] = cc[-1]
             if us["changed"] or not PF.load()["pos"]:
                 targets.update({s0: PF.US_CAP / len(us["hold"]) for s0 in us["hold"]
                                 if s0 in prices})
