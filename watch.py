@@ -59,6 +59,8 @@ VOL_TARGET = float(os.environ.get("CW_VOL_TARGET", "0") or 0)
 POS_CAP = float(os.environ.get("CW_POS_CAP", "0.35") or 0.35)     # 单腿名义上限（占总资金）
 LEV_MAX = float(os.environ.get("CW_LEV", "1") or 1)               # 最大杠杆，只在强信号启用
 BAND = float(os.environ.get("CW_BAND", "0.05") or 0.05)           # 多空中性死区：票数在 50%±BAND 内不建仓，防震荡反复
+MAX_DD = float(os.environ.get("CW_MAX_DD", "0.30") or 0)          # 净值回撤熔断线（0=关闭）；触线当日清仓停手
+HALT = PAPER / "halt.json"
 CASH_MIN = float(os.environ.get("CW_CASH_MIN", "0.15") or 0.15)   # 现金底仓，永不满仓
 LEV_GATE = float(os.environ.get("CW_LEV_GATE", "0.75") or 0.75)   # 仓位建议≥此值才上杠杆
 
@@ -413,6 +415,15 @@ def notify(title: str, body: str) -> None:
             logline(f"webhook fail: {e}")
 
 
+def is_halted() -> bool:
+    """当日是否已触发熔断（UTC 日）。"""
+    try:
+        d = json.loads(HALT.read_text())
+        return d.get("day") == datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    except Exception:
+        return False
+
+
 def logline(s: str) -> None:
     PAPER.mkdir(parents=True, exist_ok=True)
     with LOG.open("a") as f:
@@ -465,18 +476,31 @@ def once(commit: bool, verbose: bool = True) -> list[str]:
                     cc = us_close(s0, US_POOL[s0])
                     if cc:
                         prices[s0] = cc[-1]
+            # 风控熔断：净值回撤触线 → 当日强制清仓、不再开新仓（防空头被单边暴涨打爆）
+            _m = None
+            try:
+                _m = PF.mark(PF.load(), prices)
+            except Exception:
+                pass
+            _hit = bool(MAX_DD > 0 and _m and _m["ret"] <= -MAX_DD)
+            if _hit and not is_halted():
+                HALT.write_text(json.dumps({"day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                                            "equity": _m["equity"], "ret": _m["ret"]}))
+                out.append(f"【风控熔断】净值 {_m['equity']:.2f}$，回撤 {_m['ret']*100:.1f}% "
+                           f"触及 -{MAX_DD*100:.0f}%，今日全部平仓并停止开仓")
             # 币安腿：多空双向。每 pair 由 side(±1) 定方向、target_pos 定档位 × 单腿上限，
             # 强信号才上杠杆；永不满仓——总名义（多头与空头绝对值相加）夹在可用额度内，
             # 超出按比例缩。
             targets = {}
-            for p0 in cur_all.values():
-                p = p0["pair"]
-                t = float(p0.get("target_pos") or 0.0)
-                sd = int(p0.get("side") or 0)
-                if sd == 0 or t <= 0 or p not in prices:
-                    continue
-                lev = LEV_MAX if t >= LEV_GATE else 1.0
-                targets[p] = PF.TOTAL_USD * POS_CAP * t * lev * sd
+            if not (_hit or is_halted()):
+                for p0 in cur_all.values():
+                    p = p0["pair"]
+                    t = float(p0.get("target_pos") or 0.0)
+                    sd = int(p0.get("side") or 0)
+                    if sd == 0 or t <= 0 or p not in prices:
+                        continue
+                    lev = LEV_MAX if t >= LEV_GATE else 1.0
+                    targets[p] = PF.TOTAL_USD * POS_CAP * t * lev * sd
             gross = sum(abs(v) for v in targets.values())
             # 上限 = 可用现金（含借款额度）− 现金底仓；借款额度为 0 时就是纯现货口径
             cap_gross = PF.TOTAL_USD * (1 - CASH_MIN) + PF.DEBT_MAX
