@@ -1,12 +1,14 @@
 """模拟操盘账本（$1000 纸面组合，随信号自动虚拟成交）。
 
 规则：
-  · 资金 50/50：加密 $500 + 美股 $500
-  · 加密目标：动量 long 的币均分加密额度（BTC/ETH 各半仓则各 25%）；carry 当前不启用
-  · 美股目标：调仓日更新后的 5 只均分美股额度
+  · 多空双向：信号转多则做多（qty>0），转空则做空（qty<0），无信号则不持仓
+  · 加密目标：每 pair 按 side(±1) × target_pos(波动率定档) × 单腿上限，
+    总名义（多空绝对值之和）夹在 现金+借款额度 以内
+  · 空头口径：卖出所得计入现金，空头持仓以负 qty 记账，
+    净值 = 现金 + Σ(qty×现价)，与多头同一恒等式，盈亏自洽
   · 每次 watch 轮询后 reconcile：目标 vs 当前持仓的差额按现价虚拟成交，
     成本 = 单边 5bp + 滑点 5bp（合计 10bp），成交记 ledger.jsonl
-  · 推送带【账户】块：净值/现金/持仓/收益率
+  · 推送带【账户】块：净值/现金/多空持仓/收益率
 """
 from __future__ import annotations
 
@@ -79,67 +81,109 @@ def mark(b: dict, prices: dict[str, float]) -> dict:
 
 
 def reconcile(targets: dict[str, float], prices: dict[str, float]) -> tuple[list[str], dict]:
-    """targets: {sym: 目标美元}. 先卖后买，成本计入。返回(成交描述, 账户状态)。"""
+    """targets: {sym: 目标美元}，负值 = 目标空头。先卖(含开空)后买(含回补)，成本计入。
+
+    空头以负 qty 记账；卖出（开空）现金流入，买入（回补）现金流出；
+    净值 = 现金 + Σ(qty×现价)，多头空头共用同一恒等式。
+    """
     b = load()
     fills: list[str] = []
 
-    def drift_ok(sym: str, cur_usd: float, tgt: float) -> bool:
-        if tgt == 0.0 and cur_usd > 0:
-            return cur_usd > 2.0                     # 清仓：只要还有 >2$ 就执行
-        if tgt > cur_usd:
-            return tgt - cur_usd > max(2.0, 0.05 * cur_usd)
-        return cur_usd - tgt > max(2.0, 0.05 * tgt)  # 减仓缓冲
+    def need_trade(cur_usd: float, tgt: float) -> bool:
+        if tgt == 0.0 and abs(cur_usd) > 0:
+            return abs(cur_usd) > 2.0                     # 清仓：还有 >2$ 就执行
+        return abs(tgt - cur_usd) > max(2.0, 0.05 * max(abs(cur_usd), abs(tgt)))
 
-    # 先卖（减仓/清仓）
-    for sym in list(b["pos"].keys()):
-        px0 = prices.get(sym, b["pos"][sym]["cost"])   # 缺价时按成本价兜底，避免整块抛异常
-        cur_usd = b["pos"][sym]["qty"] * px0
-        tgt = targets.get(sym, 0.0)
-        if tgt < cur_usd and drift_ok(sym, cur_usd, tgt):
-            sell_usd = cur_usd - tgt
-            qty = min(b["pos"][sym]["qty"], sell_usd / max(px0, 1e-9))
-            proceeds = qty * px0 * (1 - COST)
-            b["cash"] += proceeds
-            avg = b["pos"][sym]["cost"]
-            pnl = qty * (px0 - avg)
-            b["pos"][sym]["qty"] -= qty
-            if b["pos"][sym]["qty"] * px0 < 0.5:
-                del b["pos"][sym]
-            fills.append(f"卖 {sym} {qty:.6g} @ {px0:,.4f}（费用 {qty*px0*COST:.2f}$，"
-                         f"已实现 {pnl:+.2f}$）")
-            record(dict(ts=now(), side="sell", sym=sym, qty=qty, px=px0, pnl=round(pnl, 2)))
-    # 再买（按目标缺口，现金约束下按比例）
-    buys = []
-    for sym, tgt in targets.items():
-        cur_usd = b["pos"].get(sym, {}).get("qty", 0.0) * prices.get(sym, 0.0)
-        gap = tgt - cur_usd
-        if gap > 1 and sym in prices and prices[sym] > 0 and drift_ok(sym, cur_usd, tgt):
-            buys.append((sym, gap))
-    need = sum(g for _, g in buys)
-    # 现金约束：允许透支到 -DEBT_MAX（杠杆借款额度），DEBT_MAX=0 即纯现货不透支
-    k = min(1.0, max(0.0, (b["cash"] + DEBT_MAX)) / need) if need > 0 else 0.0
-    for sym, gap in buys:
-        spend = gap * k
-        qty = spend / (prices[sym] * (1 + COST))
-        b["cash"] -= qty * prices[sym] * (1 + COST)
-        old = b["pos"].get(sym)
-        if old:
-            tot = old["qty"] + qty
-            b["pos"][sym] = {"qty": tot, "cost": (old["qty"]*old["cost"] + qty*prices[sym]) / tot}
+    sells: list[tuple[str, float, float]] = []            # (sym, px, 卖出数量)
+    buys: list[tuple[str, float, float]] = []             # (sym, px, 买入数量)
+    for sym in sorted(set(b["pos"]) | set(targets)):
+        px0 = prices.get(sym) or (b["pos"].get(sym, {}) or {}).get("cost")
+        if not px0 or px0 <= 0:
+            continue
+        cur_qty = b["pos"].get(sym, {}).get("qty", 0.0)
+        cur_usd = cur_qty * px0
+        tgt = float(targets.get(sym, 0.0))
+        if not need_trade(cur_usd, tgt):
+            continue
+        dq = tgt / px0 - cur_qty
+        if dq < 0:
+            sells.append((sym, px0, -dq))
+        elif dq > 0:
+            buys.append((sym, px0, dq))
+
+    # 先卖：减多仓（实现盈亏）或开空（不实现），现金流入
+    for sym, px0, qty in sells:
+        st0 = b["pos"].get(sym) or {"qty": 0.0, "cost": px0}
+        cur_qty, cost = st0["qty"], st0["cost"]
+        left, cash_in, pnl = qty, 0.0, 0.0
+        if cur_qty > 0:                                   # 先平多头
+            cq = min(left, cur_qty)
+            cash_in += cq * px0 * (1 - COST)
+            pnl += cq * (px0 - cost)
+            left -= cq
+            cur_qty -= cq
+        if left > 1e-12:                                  # 余量开空
+            cash_in += left * px0 * (1 - COST)
+            base = abs(min(cur_qty, 0.0))
+            cost = (base * cost + left * px0) / (base + left) if base > 0 else px0
+            cur_qty -= left
+        b["cash"] += cash_in
+        if abs(cur_qty) * px0 < 0.5:
+            b["pos"].pop(sym, None)
         else:
-            b["pos"][sym] = {"qty": qty, "cost": prices[sym]}
-        fills.append(f"买 {sym} {qty:.6g} @ {prices[sym]:,.4f}（{spend:.2f}$，费用 {spend*COST:.2f}$）")
-        record(dict(ts=now(), side="buy", sym=sym, qty=qty, px=prices[sym]))
+            b["pos"][sym] = {"qty": cur_qty, "cost": cost}
+        tag = "开空" if cur_qty < 0 else "卖"
+        fills.append(f"{tag} {sym} {qty:.6g} @ {px0:,.4f}（{cash_in:.2f}$，已实现 {pnl:+.2f}$）")
+        record(dict(ts=now(), side="short" if cur_qty < 0 else "sell", sym=sym,
+                    qty=qty, px=px0, pnl=round(pnl, 2)))
+
+    # 再买：回补空头（实现盈亏）或加多，受 现金+借款额度 约束按比例
+    need = sum(qty * px0 for _, px0, qty in buys)
+    k = min(1.0, max(0.0, (b["cash"] + DEBT_MAX)) / need) if need > 0 else 0.0
+    for sym, px0, qty0 in buys:
+        qty = qty0 * k
+        if qty * px0 < 1:
+            continue
+        st0 = b["pos"].get(sym) or {"qty": 0.0, "cost": px0}
+        cur_qty, cost = st0["qty"], st0["cost"]
+        left, pnl = qty, 0.0
+        if cur_qty < 0:                                   # 先回补空头
+            cq = min(left, -cur_qty)
+            pnl += cq * (cost - px0)
+            left -= cq
+            cur_qty += cq
+        if left > 1e-12:                                  # 余量加多
+            base = max(cur_qty, 0.0)
+            cost = (base * cost + left * px0) / (base + left) if base > 0 else px0
+            cur_qty += left
+        b["cash"] -= qty * px0 * (1 + COST)
+        if abs(cur_qty) * px0 < 0.5:
+            b["pos"].pop(sym, None)
+        else:
+            b["pos"][sym] = {"qty": cur_qty, "cost": cost}
+        tag = "回补" if pnl != 0 else "买"
+        fills.append(f"{tag} {sym} {qty:.6g} @ {px0:,.4f}（{qty*px0:.2f}$，"
+                     f"费用 {qty*px0*COST:.2f}$，已实现 {pnl:+.2f}$）")
+        record(dict(ts=now(), side="cover" if pnl != 0 else "buy", sym=sym,
+                    qty=qty, px=px0, pnl=round(pnl, 2)))
+
     save(b)
     return fills, mark(b, prices)
 
 
 def account_lines(b: dict, prices: dict[str, float]) -> str:
     st = mark(b, prices)
+    longs = sum(q["qty"] * prices.get(s, q["cost"]) for s, q in b["pos"].items() if q["qty"] > 0)
+    shorts = sum(-q["qty"] * prices.get(s, q["cost"]) for s, q in b["pos"].items() if q["qty"] < 0)
     L = [f"【账户 $1000 模拟】净值 {st['equity']:.2f}$（{st['ret']*100:+.2f}%）　"
-         f"现金 {st['cash']:.2f}$"]
+         f"现金 {st['cash']:.2f}$　多头 {longs:.0f}$ / 空头 {shorts:.0f}$"]
     for sym, q in b["pos"].items():
         px = prices.get(sym, q["cost"])
-        L.append(f"  · {sym:<6} {q['qty']:.6g} ≈ {q['qty']*px:.2f}$（现价 {px:,.4f}，"
-                 f"成本 {q['cost']:,.4f}，{(px/q['cost']-1)*100:+.1f}%）")
+        qty = q["qty"]
+        s = "多" if qty > 0 else "空"
+        chg = (px / q["cost"] - 1) * 100 if qty > 0 else (q["cost"] / px - 1) * 100
+        L.append(f"  · {sym:<8} {s} {abs(qty):.6g} ≈ {qty*px:.2f}$（现价 {px:,.4f}，"
+                 f"成本 {q['cost']:,.4f}，{chg:+.1f}%）")
+    if not b["pos"]:
+        L.append("  · 空仓待信号")
     return "\n".join(L)

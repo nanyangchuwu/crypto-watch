@@ -58,6 +58,7 @@ CONFIRM = int(os.environ.get("CW_CONFIRM", "0") or 0)
 VOL_TARGET = float(os.environ.get("CW_VOL_TARGET", "0") or 0)
 POS_CAP = float(os.environ.get("CW_POS_CAP", "0.35") or 0.35)     # 单腿名义上限（占总资金）
 LEV_MAX = float(os.environ.get("CW_LEV", "1") or 1)               # 最大杠杆，只在强信号启用
+BAND = float(os.environ.get("CW_BAND", "0.05") or 0.05)           # 多空中性死区：票数在 50%±BAND 内不建仓，防震荡反复
 CASH_MIN = float(os.environ.get("CW_CASH_MIN", "0.15") or 0.15)   # 现金底仓，永不满仓
 LEV_GATE = float(os.environ.get("CW_LEV_GATE", "0.75") or 0.75)   # 仓位建议≥此值才上杠杆
 
@@ -136,7 +137,10 @@ def snap(pair: str) -> dict:
     v_now = vote(0)
     # 连续 CONFIRM 日同向（含今日）——回测里 3 日假突破率降 20pp、换手腰斩
     conf_ok = all(vote(k) > 0.5 for k in range(CONFIRM + 1))
-    long = v_now > 0.5 and conf_ok
+    conf_dn = all(vote(k) < 0.5 for k in range(CONFIRM + 1))
+    long = v_now >= 0.5 + BAND and conf_ok
+    short = v_now <= 0.5 - BAND and conf_dn
+    side = 1 if long else (-1 if short else 0)
 
     # 触发价：集成模式下 = 各窗口触发价的中位数（价格站上它 = 过半窗口翻多）
     trig = {f"trigger{w}": float(arr[n - 1 - w]) for w in wins}
@@ -144,11 +148,11 @@ def snap(pair: str) -> dict:
     trig_ens = triggers[len(triggers) // 2] if len(triggers) % 2 else \
         (triggers[len(triggers) // 2 - 1] + triggers[len(triggers) // 2]) / 2
 
-    # 20 日已实现年化波动 → 仓位建议（波动率目标）
+    # 20 日已实现年化波动 → 仓位建议（波动率目标）；多空共用同一套定档
     rets = pd.Series(arr[-21:]).pct_change().dropna()
     rv = float(rets.std()) * (365 ** 0.5) if len(rets) > 1 else 0.0
     tpos = 0.0
-    if long:
+    if side:
         tpos = round(min(1.0, VOL_TARGET / rv), 2) if (VOL_TARGET > 0 and rv > 0) else 1.0
 
     try:
@@ -169,6 +173,7 @@ def snap(pair: str) -> dict:
         mom90=bool(last > float(s.iloc[-91])),
         trigger30=float(s.iloc[-31]), trigger90=float(s.iloc[-91]),
         vote=round(v_now, 3), confirm=CONFIRM, conf_ok=bool(conf_ok), long=bool(long),
+        short=bool(short), side=int(side), conf_dn=bool(conf_dn),
         trigger_ens=float(trig_ens), rv20=round(rv, 4), target_pos=tpos,
         cum20=cum20, ann20=ann20, carry=bool(cum20 > 0),
     )
@@ -303,12 +308,16 @@ def decision_lines(cur_all: dict, us: dict) -> str:
     """每次推送都带的『当下决策』块。"""
     L = ["【当下决策】"]
     for pair, c in cur_all.items():
-        if c["long"]:
-            pos = f"仓位{c['target_pos']*100:.0f}%" if c["target_pos"] else "满仓"
-            L.append(f"· {pair} 持有({pos})，跌破 {c['trigger_ens']:,.0f} 离场")
+        sd = int(c.get("side") or (1 if c.get("long") else 0))
+        pos = f"仓位{c['target_pos']*100:.0f}%" if c.get("target_pos") else "满仓"
+        if sd > 0:
+            L.append(f"· {pair} 做多({pos})，跌破 {c['trigger_ens']:,.0f} 离场")
+        elif sd < 0:
+            L.append(f"· {pair} 做空({pos})，涨破 {c['trigger_ens']:,.0f} 平空")
         else:
             L.append(f"· {pair} 空仓，翻多需收盘> {c['trigger_ens']:,.0f}"
-                     f"（现 {c['price']:,.0f}，差 {(c['trigger_ens']/c['price']-1)*100:+.0f}%）")
+                     f"（现 {c['price']:,.0f}，距 {(c['trigger_ens']/c['price']-1)*100:+.0f}%）"
+                     f"，翻空需收盘< {c['trigger_ens']:,.0f}")
         if c["ann20"] >= CARRY_MIN_ANN:
             L.append(f"· {pair} carry 可上（费率年化 {c['ann20']:.1f}%≥{CARRY_MIN_ANN:.0f}%）")
     if us["hold"]:
@@ -320,13 +329,13 @@ def decision_lines(cur_all: dict, us: dict) -> str:
 
 def label(st: dict) -> str:
     v = st.get("vote")
-    if v is None:                      # 老状态文件兼容
-        return "多" if (st["mom30"] and st["mom90"]) else ("半" if st["mom30"] else "空")
-    if v <= 0:
+    if st.get("short"):
         return "空"
-    if not st.get("long"):
-        return "半" if v >= 0.5 else "小半"
-    return "多" if v >= 1 else "大半"
+    if v is None:                      # 老状态文件兼容
+        return "多" if (st["mom30"] and st["mom90"]) else ("半" if st["mom30"] else "空仓")
+    if st.get("long"):
+        return "多" if v >= 1 else "多半"
+    return "观望"
 
 
 def diff(prev: dict | None, cur: dict) -> list[str]:
@@ -337,15 +346,18 @@ def diff(prev: dict | None, cur: dict) -> list[str]:
         return msgs
 
     if label(prev) != label(cur):
-        arrow = {"空": "空仓", "小半": "小仓位", "半": "半仓", "大半": "大半仓", "多": "满仓"}
+        arrow = {"空": "做空", "观望": "观望", "多半": "多半仓", "多": "满仓"}
         p = label(prev); c = label(cur)
         extra = ""
         if cur.get("vote") is not None:
             extra = f"　票数 {cur['vote']*100:.0f}%"
-            if cur.get("target_pos") is not None and cur["long"]:
-                extra += f"　建议仓位 {cur['target_pos']*100:.0f}%（20日波动 {cur['rv20']*100:.0f}%）"
+            if cur.get("target_pos") is not None and cur.get("side"):
+                extra += (f"　建议{'空' if cur['side'] < 0 else '多'}头仓位 "
+                          f"{cur['target_pos']*100:.0f}%（20日波动 {cur['rv20']*100:.0f}%）")
             if CONFIRM and not cur.get("conf_ok") and cur["vote"] > 0.5:
                 extra += f"　待 {CONFIRM} 日确认"
+            if CONFIRM and not cur.get("conf_dn") and not cur.get("short") and cur["vote"] < 0.5:
+                extra += f"　待 {CONFIRM} 日确认（空）"
         msgs.append(
             f"【动量翻仓】{cur['pair']} {arrow.get(p, p)} → {arrow.get(c, c)}{extra}　"
             f"价 {cur['price']:,.0f}（30日 {cur['ret30']*100:+.1f}%，距MA200 {cur['ma200_dev']*100:+.1f}%）")
@@ -426,7 +438,9 @@ def once(commit: bool, verbose: bool = True) -> list[str]:
                 vt = f"票数{c['vote']*100:3.0f}%"
                 if c.get("conf_ok") is False and c["vote"] > 0.5:
                     vt += f"(待{CONFIRM}日确认)"
-                if c.get("long"):
+                if c.get("conf_dn") is False and c.get("short") is False and c["vote"] < 0.5:
+                    vt += f"(空待{CONFIRM}日确认)"
+                if c.get("side"):
                     vt += f" 仓位{c['target_pos']*100:.0f}%"
             print(f"  {pair} {label(c):2s} {vt} 价{c['price']:>10,.0f} "
                   f"30日{c['ret30']*100:+6.1f}% 距MA200{c['ma200_dev']*100:+6.1f}% "
@@ -451,17 +465,19 @@ def once(commit: bool, verbose: bool = True) -> list[str]:
                     cc = us_close(s0, US_POOL[s0])
                     if cc:
                         prices[s0] = cc[-1]
-            # 币安腿：按每 pair 的波动率定档仓位（target_pos）× 单腿上限，强信号才上杠杆；
-            # 永不满仓——总名义夹在 净值×(1-现金底仓)×杠杆 以内，超出按比例缩。
+            # 币安腿：多空双向。每 pair 由 side(±1) 定方向、target_pos 定档位 × 单腿上限，
+            # 强信号才上杠杆；永不满仓——总名义（多头与空头绝对值相加）夹在可用额度内，
+            # 超出按比例缩。
             targets = {}
             for p0 in cur_all.values():
                 p = p0["pair"]
                 t = float(p0.get("target_pos") or 0.0)
-                if not p0.get("long") or t <= 0 or p not in prices:
+                sd = int(p0.get("side") or 0)
+                if sd == 0 or t <= 0 or p not in prices:
                     continue
                 lev = LEV_MAX if t >= LEV_GATE else 1.0
-                targets[p] = PF.TOTAL_USD * POS_CAP * t * lev
-            gross = sum(targets.values())
+                targets[p] = PF.TOTAL_USD * POS_CAP * t * lev * sd
+            gross = sum(abs(v) for v in targets.values())
             # 上限 = 可用现金（含借款额度）− 现金底仓；借款额度为 0 时就是纯现货口径
             cap_gross = PF.TOTAL_USD * (1 - CASH_MIN) + PF.DEBT_MAX
             if gross > cap_gross > 0:
