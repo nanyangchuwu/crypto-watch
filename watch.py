@@ -64,6 +64,18 @@ HALT = PAPER / "halt.json"
 CASH_MIN = float(os.environ.get("CW_CASH_MIN", "0.15") or 0.15)   # 现金底仓，永不满仓
 LEV_GATE = float(os.environ.get("CW_LEV_GATE", "0.75") or 0.75)   # 仓位建议≥此值才上杠杆
 
+# ── 美股腿（独立 $1000 账本，多空双向，看准机会才入场）──
+US_CAP_USD = float(os.environ.get("CW_US_CAP", "1000") or 0)        # 0=关闭美股腿
+US_POS_CAP = float(os.environ.get("CW_US_POS_CAP", "0.40") or 0.40) # 单腿名义上限（占美股额度）
+US_VOL_TARGET = float(os.environ.get("CW_US_VOL_TARGET", "0.30") or 0)
+US_TOPK = int(os.environ.get("CW_US_TOPK", "5") or 5)
+US_LEV = float(os.environ.get("CW_US_LEV", "1") or 1)
+US_LEV_GATE = float(os.environ.get("CW_US_LEV_GATE", "0.85") or 0.85)
+US_CASH_MIN = float(os.environ.get("CW_US_CASH_MIN", "0.15") or 0.15)
+US_DEBT_MAX = float(os.environ.get("CW_US_DEBT_MAX", "0") or 0)
+US_MAX_DD = float(os.environ.get("CW_US_MAX_DD", "0.30") or 0)
+US_MOM_WINS = [int(x) for x in os.environ.get("CW_US_MOM_WINS", "20,60,120").split(",") if x.strip()]
+
 
 BN_BASE = os.environ.get("CW_BN_BASE", "https://data-api.binance.vision")
 
@@ -195,6 +207,9 @@ US_LOOKBACK, US_TOPK, US_REBAL = 189, 5, 42
 US_ANCHOR_DEFAULT = "2026-11-09"          # 回测最后一次调仓日，作为实盘锚点
 US_CACHE = BASE / "us_cache.json"
 US_STATE = BASE / "us_state.json"
+US_PAPER = BASE / "paper_us"
+US_BOOK = US_PAPER / "portfolio.json"
+US_LEDGER = US_PAPER / "ledger.jsonl"
 
 
 def _get(url: str, hdr: dict) -> bytes:
@@ -306,8 +321,44 @@ def us_decision() -> dict:
                 note=f"{'调仓日到了' if changed else '未到调仓日，继续持有'}")
 
 
-def decision_lines(cur_all: dict, us: dict) -> str:
-    """每次推送都带的『当下决策』块。"""
+def us_signals() -> tuple[dict, list, str]:
+    """美股腿信号：多窗口动量定方向、20 日波动定档，只取信号最强的前 US_TOPK。
+    "看准机会"= 三个窗口里至少 2/3 同向才入场，没方向就空仓等。"""
+    rows = []
+    for sym, ac in US_POOL.items():
+        c = us_close(sym, ac)
+        if len(c) < max(US_MOM_WINS) + 2:
+            continue
+        votes = sum(1 for w in US_MOM_WINS if c[-1] / c[-1 - w] - 1 > 0)
+        frac = votes / len(US_MOM_WINS)
+        r = [c[i] / c[i - 1] - 1 for i in range(-21, 0)]
+        rv = (sum(x * x for x in r) / len(r)) ** 0.5 * (252 ** 0.5) if r else 0.0
+        score = 0.5 * (c[-1] / c[-21] - 1) + 0.3 * (c[-1] / c[-61] - 1) + 0.2 * (c[-1] / c[-121] - 1)
+        side = 1 if frac >= 2 / 3 else (-1 if frac <= 1 / 3 else 0)
+        rows.append(dict(sym=sym, px=c[-1], score=score, rv=rv, side=side, vote=frac))
+        time.sleep(0.12)
+    if not rows:
+        return {}, [], "美股数据取不到"
+    elig = sorted([r0 for r0 in rows if r0["side"] != 0],
+                  key=lambda x: abs(x["score"]), reverse=True)[:US_TOPK]
+    targets = {}
+    for r0 in elig:
+        t = min(1.0, US_VOL_TARGET / r0["rv"]) if (US_VOL_TARGET > 0 and r0["rv"] > 0) else 1.0
+        lev = US_LEV if t >= US_LEV_GATE else 1.0
+        r0["tpos"] = round(t, 2)
+        targets[r0["sym"]] = US_CAP_USD * US_POS_CAP * t * lev * r0["side"]
+    gross = sum(abs(v) for v in targets.values())
+    cap = US_CAP_USD * (1 - US_CASH_MIN) + US_DEBT_MAX
+    if gross > cap > 0:
+        k = cap / gross
+        targets = {s0: v * k for s0, v in targets.items()}
+    note = (f"取 {len(elig)} 只（池 {len(rows)} 只）" if elig
+            else f"无明确方向（已评 {len(rows)} 只），空仓等机会")
+    return targets, elig, note
+
+
+def decision_lines(cur_all: dict, us_memo: tuple | None = None) -> str:
+    """每次推送都带的『当下决策』块。us_memo=(picks, note) 美股腿决策。"""
     L = ["【当下决策】"]
     for pair, c in cur_all.items():
         sd = int(c.get("side") or (1 if c.get("long") else 0))
@@ -322,10 +373,13 @@ def decision_lines(cur_all: dict, us: dict) -> str:
                      f"，翻空需收盘< {c['trigger_ens']:,.0f}")
         if c["ann20"] >= CARRY_MIN_ANN:
             L.append(f"· {pair} carry 可上（费率年化 {c['ann20']:.1f}%≥{CARRY_MIN_ANN:.0f}%）")
-    if us["hold"]:
-        L.append(f"· 美股持有：{','.join(us['hold'])}（下次调仓 {us['next_rebal']}，{us['note']}）")
+    picks, unote = (us_memo or ([], "美股腿未运行"))
+    if picks:
+        L.append("· 美股：" + "，".join(
+            f"{r0['sym']}{'多' if r0['side'] > 0 else '空'}{r0['tpos']*100:.0f}%"
+            f"(票{r0['vote']*100:.0f}%)" for r0 in picks))
     else:
-        L.append(f"· 美股：{us['note']}")
+        L.append(f"· 美股：{unote}")
     return "\n".join(L)
 
 
@@ -459,23 +513,11 @@ def once(commit: bool, verbose: bool = True) -> list[str]:
     if commit and cur_all:
         merged = {**prev_all, **cur_all}
         STATE.write_text(json.dumps(merged, ensure_ascii=False, indent=1))
-    us = us_decision() if os.environ.get("CW_US", "1") == "1" else dict(
-        hold=[], next_rebal="?", changed=False, moved_in=[], moved_out=[], note="已关闭")
-    if us["changed"] and us["hold"]:
-        out.append("【美股调仓】移入 " + ",".join(us["moved_in"] or ["无"]) +
-                   "　移出 " + ",".join(us["moved_out"] or ["无"]) +
-                   f"　下次 {us['next_rebal']}")
+    us_memo = ([], "美股腿未运行")
     prices = {p0["pair"]: p0["price"] for p0 in cur_all.values()}
     acct = None
     if PF is not None and cur_all and os.environ.get("CW_SIM", "1") == "1":
         try:
-            # 账本现有持仓也要按市价定价：调仓日被移出的旧持仓不在 us["hold"] 里，
-            # 否则 reconcile 卖出时 prices[sym] 缺价直接抛异常、整块静默跳过。
-            for s0 in PF.load()["pos"]:
-                if s0 not in prices and s0 in US_POOL:
-                    cc = us_close(s0, US_POOL[s0])
-                    if cc:
-                        prices[s0] = cc[-1]
             # 风控熔断：净值回撤触线 → 当日强制清仓、不再开新仓（防空头被单边暴涨打爆）
             _m = None
             try:
@@ -507,17 +549,34 @@ def once(commit: bool, verbose: bool = True) -> list[str]:
             if gross > cap_gross > 0:
                 k = cap_gross / gross
                 targets = {s0: v * k for s0, v in targets.items()}
-            for s0 in us["hold"]:
-                cc = us_close(s0, US_POOL.get(s0, "stocks"))
-                if cc:
-                    prices[s0] = cc[-1]
-            # 每周期都把美股均权并入目标（修 churn：targets 缺美股 → 判清仓 → 下轮又全买）
-            if os.environ.get("CW_US", "1") == "1" and us["hold"]:
-                targets.update({s0: PF.US_CAP / len(us["hold"]) for s0 in us["hold"]
-                                if s0 in prices})
             fills, acct = PF.reconcile(targets, prices)
             for f0 in fills:
                 out.append("【模拟成交】" + f0)
+            # ---- 美股腿：独立 $1000 账本，多空双向 ----
+            if US_CAP_USD > 0:
+                try:
+                    us_tg, us_pick, us_note = us_signals()
+                    for r0 in us_pick:
+                        prices[r0["sym"]] = r0["px"]
+                    # 旧持仓（可能已不在 pick 里）也要定价，否则平不掉
+                    for s0 in PF.load(US_BOOK, US_CAP_USD)["pos"]:
+                        if s0 not in prices:
+                            cc = us_close(s0, US_POOL.get(s0, "stocks"))
+                            if cc:
+                                prices[s0] = cc[-1]
+                    _um = PF.mark(PF.load(US_BOOK, US_CAP_USD), prices)
+                    if US_MAX_DD > 0 and _um["ret"] <= -US_MAX_DD:
+                        us_tg = {}
+                        out.append(f"【美股熔断】净值 {_um['equity']:.2f}$，回撤 "
+                                   f"{_um['ret']*100:.1f}% 触及 -{US_MAX_DD*100:.0f}%，今日清仓")
+                    us_fills, _ = PF.reconcile(us_tg, prices, US_BOOK, US_LEDGER,
+                                               US_CAP_USD, US_DEBT_MAX)
+                    for f0 in us_fills:
+                        out.append("【美股成交】" + f0)
+                    us_memo = (us_pick, us_note)
+                except Exception as e:
+                    logline(f"us leg fail: {e}")
+                    us_memo = ([], "美股腿异常")
         except Exception as e:
             logline(f"portfolio fail: {e}")
     if out:
@@ -527,11 +586,16 @@ def once(commit: bool, verbose: bool = True) -> list[str]:
                 f.write(json.dumps({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                                     "msg": m}, ensure_ascii=False) + "\n")
             print("  >> " + m)
-        body = decision_lines(cur_all, us) + "\n\n【变化】\n" + "\n".join(out)
-        # 事件驱动播报：只在新进展/入场/抛出时推，必带营收（账户）块
-        if PF is not None:
-            body = PF.account_lines(PF.load(), prices) + "\n\n" + body
-        notify("加密机会监控", body)
+        # 只要没有真成交（含熔断清仓）就不推送，避免刷屏
+        trade = [m for m in out if ("成交" in m or "熔断" in m)]
+        if trade:
+            body = decision_lines(cur_all, us_memo) + "\n\n【变化】\n" + "\n".join(out)
+            if PF is not None:
+                body = (PF.account_lines(PF.load(), prices)
+                        + "\n\n" + PF.account_lines(PF.load(US_BOOK, US_CAP_USD), prices,
+                                                     "【美股 $1000 模拟】")
+                        + "\n\n" + body)
+            notify("加密机会监控", body)
     return out
 
 
