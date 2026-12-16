@@ -154,7 +154,10 @@ def snap(pair: str) -> dict:
     conf_dn = all(vote(k) < 0.5 for k in range(CONFIRM + 1))
     long = v_now >= 0.5 + BAND and conf_ok
     short = v_now <= 0.5 - BAND and conf_dn
-    side = 1 if long else (-1 if short else 0)
+    ma200 = float(s.iloc[-200:].mean())
+    # 趋势过滤：多头只在 MA200 之上、空头只在 MA200 之下——防逆大势开仓
+    side = (1 if (long and last > ma200)
+            else (-1 if (short and last < ma200) else 0))
 
     # 触发价：集成模式下 = 各窗口触发价的中位数（价格站上它 = 过半窗口翻多）
     trig = {f"trigger{w}": float(arr[n - 1 - w]) for w in wins}
@@ -337,6 +340,9 @@ def us_signals() -> tuple[dict, list, str]:
         rv = (sum(x * x for x in r) / len(r)) ** 0.5 * (252 ** 0.5) if r else 0.0
         score = 0.5 * (c[-1] / c[-21] - 1) + 0.3 * (c[-1] / c[-61] - 1) + 0.2 * (c[-1] / c[-121] - 1)
         side = 1 if frac >= 2 / 3 else (-1 if frac <= 1 / 3 else 0)
+        ma200 = sum(c[-200:]) / 200 if len(c) >= 200 else None
+        if ma200 and ((side > 0 and c[-1] < ma200) or (side < 0 and c[-1] > ma200)):
+            side = 0   # 趋势过滤：不逆 MA200 开仓
         rows.append(dict(sym=sym, px=c[-1], score=score, rv=rv, side=side, vote=frac))
         time.sleep(0.12)
     if not rows:
