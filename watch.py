@@ -167,7 +167,9 @@ def snap(pair: str) -> dict:
     rv = float(rets.std()) * (365 ** 0.5) if len(rets) > 1 else 0.0
     tpos = 0.0
     if side:
-        tpos = round(min(1.0, VOL_TARGET / rv), 2) if (VOL_TARGET > 0 and rv > 0) else 1.0
+        # 仓位档位化：只取 0.25/0.5/0.75/1.0 四档，避免 rv 小幅漂移就改仓（治微调磨损）
+        tpos = (max(0.25, round(min(1.0, VOL_TARGET / rv) * 4) / 4)
+                if (VOL_TARGET > 0 and rv > 0) else 1.0)
 
     try:
         fr = sorted(api(f"/futures/usdt/funding_rate?contract={pair}&limit=60"),
@@ -345,7 +347,8 @@ def us_signals() -> tuple[dict, list, str]:
     for r0 in elig:
         t = min(1.0, US_VOL_TARGET / r0["rv"]) if (US_VOL_TARGET > 0 and r0["rv"] > 0) else 1.0
         lev = US_LEV if t >= US_LEV_GATE else 1.0
-        r0["tpos"] = round(t, 2)
+        t = max(0.25, round(t * 4) / 4)   # 同样档位化
+        r0["tpos"] = t
         targets[r0["sym"]] = US_CAP_USD * US_POS_CAP * t * lev * r0["side"]
     gross = sum(abs(v) for v in targets.values())
     cap = US_CAP_USD * (1 - US_CASH_MIN) + US_DEBT_MAX

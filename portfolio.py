@@ -98,7 +98,8 @@ def reconcile(targets: dict[str, float], prices: dict[str, float], book=None,
     def need_trade(cur_usd: float, tgt: float) -> bool:
         if tgt == 0.0 and abs(cur_usd) > 0:
             return abs(cur_usd) > 2.0                     # 清仓：还有 >2$ 就执行
-        return abs(tgt - cur_usd) > max(2.0, 0.05 * max(abs(cur_usd), abs(tgt)))
+        # 门槛：绝对 15$ 或 10% 取大 —— 挡掉 12$ 级微调，减少磨损（旧 2$/5% 太松）
+        return abs(tgt - cur_usd) > max(15.0, 0.10 * max(abs(cur_usd), abs(tgt)))
 
     sells: list[tuple[str, float, float]] = []            # (sym, px, 卖出数量)
     buys: list[tuple[str, float, float]] = []             # (sym, px, 买入数量)
