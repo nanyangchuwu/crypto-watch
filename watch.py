@@ -179,11 +179,13 @@ def snap(pair: str) -> dict:
                     key=lambda x: int(x["t"]))
         cum20 = sum(float(x["r"]) for x in fr[-20:])
         # 年化必须按真实结算间隔算：币安是 8h/次（早年也有 4h/1h），用时间戳推，别硬编码 20 期/年
-        ts20 = [int(x["t"]) for x in fr[-20:]]
+        ts20 = [int(x["t"]) for x in fr[-20:]]          # gate.io 时间戳是「秒」
         if len(ts20) >= 2:
-            step_h = (ts20[-1] - ts20[-2]) / 3.6e6 or 8.0
-            hours = ((ts20[-1] - ts20[0]) / 3.6e6) + step_h
+            step_h = (ts20[-1] - ts20[-2]) / 3600.0 or 8.0
+            hours = (ts20[-1] - ts20[0]) / 3600.0 + step_h
             ann20 = cum20 / hours * 24 * 365 * 100 if hours > 0 else 0.0
+            if abs(ann20) > 1000:                        # 兜底：口径异常就退回 8h/次假设
+                ann20 = cum20 / (len(ts20) * 8.0) * 24 * 365 * 100
         else:
             ann20 = 0.0
     except Exception:
