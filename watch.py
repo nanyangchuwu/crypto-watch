@@ -178,7 +178,14 @@ def snap(pair: str) -> dict:
         fr = sorted(api(f"/futures/usdt/funding_rate?contract={pair}&limit=60"),
                     key=lambda x: int(x["t"]))
         cum20 = sum(float(x["r"]) for x in fr[-20:])
-        ann20 = cum20 * (365 / 20) * 100
+        # 年化必须按真实结算间隔算：币安是 8h/次（早年也有 4h/1h），用时间戳推，别硬编码 20 期/年
+        ts20 = [int(x["t"]) for x in fr[-20:]]
+        if len(ts20) >= 2:
+            step_h = (ts20[-1] - ts20[-2]) / 3.6e6 or 8.0
+            hours = ((ts20[-1] - ts20[0]) / 3.6e6) + step_h
+            ann20 = cum20 / hours * 24 * 365 * 100 if hours > 0 else 0.0
+        else:
+            ann20 = 0.0
     except Exception:
         cum20, ann20 = 0.0, 0.0
 
