@@ -182,6 +182,12 @@ def snap(pair: str) -> dict:
     except Exception:
         cum20, ann20 = 0.0, 0.0
 
+    # carry 入仓：做空收正费率、做多收负费率 → 顺 carry 加一档；逆 carry 降一档。
+    # 这是不增加方向风险的纯增强，所以不受 MA200/tpos 之外的条件限制。
+    if side and tpos > 0 and abs(ann20) >= CARRY_MIN_ANN:
+        favor = (side < 0 and ann20 > 0) or (side > 0 and ann20 < 0)
+        tpos = (min(1.0, tpos + 0.25) if favor else max(0.25, tpos - 0.25))
+
     return dict(
         pair=pair, ts=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         price=last,
@@ -347,8 +353,21 @@ def us_signals() -> tuple[dict, list, str]:
         time.sleep(0.12)
     if not rows:
         return {}, [], "美股数据取不到"
-    elig = sorted([r0 for r0 in rows if r0["side"] != 0],
-                  key=lambda x: abs(x["score"]), reverse=True)[:US_TOPK]
+    # 多空分开选：按 |score| 取前 N 会让弱势股霸占全部名额 → 组合清一色单边、分散度 0。
+    # 改成多头/空头各自排序各取一半，再互相补齐，让组合天然带对冲。
+    longs = sorted([r0 for r0 in rows if r0["side"] > 0], key=lambda x: x["score"], reverse=True)
+    shorts = sorted([r0 for r0 in rows if r0["side"] < 0], key=lambda x: x["score"])
+    half = max(1, US_TOPK // 2)
+    take_l = longs[:half]
+    take_s = shorts[:half]
+    if len(take_l) + len(take_s) < US_TOPK:      # 一边不够，用另一边的次优补满
+        rest = sorted(longs[half:] + shorts[half:],
+                      key=lambda x: abs(x["score"]), reverse=True)
+        for r0 in rest:
+            if len(take_l) + len(take_s) >= US_TOPK:
+                break
+            (take_l if r0["side"] > 0 else take_s).append(r0)
+    elig = take_l + take_s
     targets = {}
     for r0 in elig:
         t = min(1.0, US_VOL_TARGET / r0["rv"]) if (US_VOL_TARGET > 0 and r0["rv"] > 0) else 1.0
